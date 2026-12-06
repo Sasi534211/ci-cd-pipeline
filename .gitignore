@@ -1,0 +1,12 @@
+__pycache__/
+*.py[cod]
+.terraform/
+*.tfstate
+*.tfstate.*
+*.tfplan
+*.tfvars
+crash.log
+evidence/
+.env
+.env.*
+*credentials*.json

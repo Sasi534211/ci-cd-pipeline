@@ -1,0 +1,9 @@
+.git
+.github
+terraform
+nginx
+scripts
+tests
+evidence
+__pycache__
+*.pyc
