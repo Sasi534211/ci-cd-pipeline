@@ -1,0 +1,91 @@
+name: CI/CD Docker Deployment
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  build-deploy-verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      TF_IN_AUTOMATION: "true"
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install dependencies and run unit tests
+        run: |
+          mkdir -p evidence
+          python -m pip install -r requirements.txt
+          python -m unittest discover -s tests -v 2>&1 | tee evidence/tests.txt
+          printf 'Event: %s\nCommit: %s\nRef: %s\n' "$GITHUB_EVENT_NAME" "$GITHUB_SHA" "$GITHUB_REF" | tee evidence/trigger.txt
+
+      - name: Build application Docker image
+        run: |
+          docker version | tee evidence/docker-version.txt
+          docker ps | tee evidence/docker-before.txt
+          docker build --tag pipeline-status:ci . 2>&1 | tee evidence/docker-build.txt
+          IMAGE_ID=$(docker image inspect pipeline-status:ci --format '{{.Id}}')
+          echo "TF_VAR_app_image_id=$IMAGE_ID" >> "$GITHUB_ENV"
+          docker image ls pipeline-status:ci | tee evidence/docker-image.txt
+
+      - name: Set up Terraform
+        uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: 1.11.4
+          terraform_wrapper: false
+
+      - name: Initialize, format, and validate Terraform
+        run: |
+          terraform version | tee evidence/terraform-version.txt
+          terraform -chdir=terraform init -input=false -no-color | tee evidence/terraform-init.txt
+          terraform -chdir=terraform fmt -check
+          terraform -chdir=terraform fmt
+          terraform -chdir=terraform validate -no-color | tee evidence/terraform-validate.txt
+
+      - name: Plan infrastructure
+        run: |
+          terraform -chdir=terraform plan -input=false -no-color -out=deployment.tfplan | tee evidence/terraform-plan.txt
+
+      - name: Deploy application with Terraform
+        run: |
+          terraform -chdir=terraform apply -input=false -no-color deployment.tfplan | tee evidence/terraform-apply.txt
+          terraform -chdir=terraform output -no-color | tee evidence/terraform-output.txt
+          terraform -chdir=terraform state list | tee evidence/terraform-state.txt
+
+      - name: Verify networking, storage, and protected HTTP service
+        run: bash scripts/verify.sh
+
+      - name: Check Terraform has no pending changes
+        run: |
+          terraform -chdir=terraform plan -input=false -no-color -detailed-exitcode | tee evidence/terraform-no-changes.txt
+          echo 'Second plan returned 0: no changes.' | tee evidence/idempotence.txt
+
+      - name: Destroy temporary Docker infrastructure
+        if: always()
+        run: |
+          if [ -f terraform/terraform.tfstate ]; then
+            terraform -chdir=terraform destroy -auto-approve -input=false -no-color | tee evidence/terraform-destroy.txt
+            docker ps --filter network=pipeline-status-network | tee evidence/docker-after.txt
+          fi
+
+      - name: Upload verification evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: pipeline-verification
+          path: evidence/
